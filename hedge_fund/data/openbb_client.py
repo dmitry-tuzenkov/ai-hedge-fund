@@ -24,7 +24,8 @@ Requires OpenBB >=5.0 specifically: the 4.x line is AGPL-3.0, a poor fit to
 pull into an MIT project; 5.0 relicensed to Apache-2.0 and, as part of the
 same rewrite, split `equity`/provider packages out of the base install.
 
-What this gets you for free (provider="yfinance" / "sec", no key needed):
+What this gets you for free, no API key anywhere (provider="yfinance" /
+"sec" / "nasdaq", all bundled by the three packages above):
 - `get_prices`, `get_snapshot` — daily OHLCV and a live quote.
 - `get_news` — Yahoo's live feed (via yfinance) ignores the requested date
   range server-side and always returns today's current headlines; this
@@ -37,29 +38,43 @@ What this gets you for free (provider="yfinance" / "sec", no key needed):
   straight from EDGAR, with a genuine filing_date/transaction_date.
 - `get_company_facts` — profile metadata. `cik`/`sic_*` are always None;
   Yahoo's profile doesn't carry them.
+- `get_earnings` / `get_earnings_history` (provider="nasdaq", the default):
+  nasdaq's `date` on each row is the real public earnings-release date —
+  genuinely later than the fiscal period it reports on, confirmed live
+  (e.g. a "Sep 2026" period announced 2026-11-02) — so `filing_date` here
+  is real, not guessed, and `hedge_fund/signals/pead.py` gets to time its
+  drift window off real information. The field set is thin (EPS + revenue,
+  actual/estimated; no balance sheet or cash flow) and the history is
+  shallow — expect roughly the last 4 quarters, not years back.
+- `get_financial_metrics` (provider="nasdaq"): a real annual-only history
+  (no quarterly) of margins and three liquidity ratios (current/quick/cash)
+  plus return_on_equity — much narrower than Financial Datasets' full
+  field set (no valuation multiples, leverage, turnover, growth, or
+  per-share figures; all left None rather than guessed), but genuinely
+  point-in-time: each row's `filing_date` is looked up from the earnings
+  history above by matching fiscal period, so it is real whenever that
+  period's earnings release was also fetched, and only falls back to the
+  conservative `filing_lag_days` exclusion (see below) when it wasn't.
 
 What is structurally degraded here, and why — read before backtesting:
 
-- `get_financial_metrics` / `get_market_cap` / `get_earnings*`: Yahoo's
-  `fundamental.metrics` returns only the CURRENT snapshot, never history —
-  it cannot answer "what was known as of this past date" at all, so this
-  client refuses provider="yfinance" for these methods outright rather than
-  silently leaking today's numbers into a backtest. The default provider
-  for them is "fmp" instead, which needs its own key (OPENBB_FMP_API_KEY).
-  Even "fmp" only gives a fiscal *period end*, never the SEC filing's real
-  public date — there is no `filing_date` equivalent to read. Fabricating
-  one would corrupt `hedge_fund/signals/pead.py`, which times its drift
-  window off a real filing_date, and the LLM agents' size-breakpoint
-  lookup in `hedge_fund/features/snapshot.py`. So `filing_date` is always
-  None here, and every row is additionally dropped unless its period end
-  is more than `filing_lag_days` (default 95 — longer than any 10-K/10-Q's
-  statutory deadline) before the requested date, as a conservative stand-in
-  for the point-in-time filter Financial Datasets does exactly with the
-  real filing_date. An analyst that requires filing_date will correctly
-  abstain on every row rather than trade off fabricated timing — that is
-  the project's existing "insufficient data" contract doing its job, not a
-  bug here.
-  `get_market_cap` is derived from `get_prices`' close on `end_date` (which
+- provider="yfinance" is refused outright for `get_financial_metrics`:
+  Yahoo's `fundamental.metrics` returns only the CURRENT snapshot, never
+  history, so it cannot answer "what was known as of this past date" at
+  all — using it would silently leak today's numbers into a backtest.
+- provider="fmp" is **not currently installable** alongside this stack:
+  the latest `openbb-fmp` on PyPI (1.6.1) still pins the pre-5.0
+  `openbb-core` (<2.0), while `openbb-equity`/`openbb-yfinance` need
+  `openbb-core>=2.0.1` — installing it breaks the rest (confirmed live:
+  it downgrades openbb-core and the other extensions stop importing).
+  If that gap closes upstream, passing fundamentals_provider="fmp" still
+  works here and gets a richer field set (valuation, leverage, per-share)
+  via `equity.fundamental.metrics`/`ratios` — but even then, FMP only
+  gives a fiscal *period end*, never a real public date, so filing_date
+  stays None for that path and the conservative `filing_lag_days` exclusion
+  (default 95 days — longer than any 10-K/10-Q's statutory deadline) is
+  what keeps a backtest from leaking the future, same as before.
+- `get_market_cap` is derived from `get_prices`' close on `end_date` (which
   *is* point-in-time) times the provider's *current* shares outstanding —
   an approximation: share counts drift slowly, but this will not track a
   secondary offering or a large buyback precisely as of a past date.
@@ -74,6 +89,7 @@ What is structurally degraded here, and why — read before backtesting:
 
 from __future__ import annotations
 
+import calendar
 from datetime import date as _date
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -112,12 +128,12 @@ class OpenBBClient:
         price_provider: str = "yfinance",
         news_provider: str = "yfinance",
         insider_provider: str = "sec",
-        fundamentals_provider: str = "fmp",
+        fundamentals_provider: str = "nasdaq",
         filing_lag_days: int = DEFAULT_FILING_LAG_DAYS,
         obb: Any = None,
     ) -> None:
         if fundamentals_provider == "yfinance":
-            raise ValueError("fundamentals_provider='yfinance' cannot honor point-in-time requests " "(it only exposes the current snapshot, never history); pass 'fmp' " "(needs OPENBB_FMP_API_KEY) or another provider that serves real history.")
+            raise ValueError("fundamentals_provider='yfinance' cannot honor point-in-time requests " "(it only exposes the current snapshot, never history); pass 'nasdaq' " "(the default — free, no key) or 'fmp' (needs OPENBB_FMP_API_KEY and its own " "package, which is not currently installable alongside openbb-equity/-yfinance; " "see the module docstring).")
         self._price_provider = price_provider
         self._news_provider = news_provider
         self._insider_provider = insider_provider
@@ -210,6 +226,62 @@ class OpenBBClient:
         period: str = "ttm",
         limit: int = 10,
     ) -> list[FinancialMetrics]:
+        if self._fundamentals_provider == "nasdaq":
+            return self._nasdaq_financial_metrics(ticker, end_date, period, limit)
+        return self._fmp_style_financial_metrics(ticker, end_date, period, limit)
+
+    def _nasdaq_financial_metrics(self, ticker: str, end_date: str, period: str, limit: int) -> list[FinancialMetrics]:
+        end = _date.fromisoformat(end_date)
+        cutoff = end - timedelta(days=self._filing_lag_days)
+        filing_dates = self._earnings_filing_dates(ticker)
+        rows = [row for row in self._results(self._client.equity.fundamental.ratios, ticker, limit=max(limit * 4, 20), provider="nasdaq") if getattr(row, "period_ending", None) is not None]
+        out: list[FinancialMetrics] = []
+        for row in sorted(rows, key=lambda r: r.period_ending, reverse=True):
+            period_end = row.period_ending
+            filing_date = filing_dates.get((period_end.year, period_end.month))
+            if filing_date is not None:
+                if filing_date > end:
+                    continue  # the real earnings release postdates end_date: genuinely not public yet
+            elif period_end > cutoff:
+                continue  # no matching earnings release found — fall back to the conservative lag
+            out.append(
+                FinancialMetrics(
+                    ticker=ticker,
+                    report_period=period_end.isoformat(),
+                    period=getattr(row, "fiscal_period", None) or period,
+                    currency=None,
+                    filing_date=filing_date.isoformat() if filing_date else None,
+                    filing_datetime=None,
+                    gross_margin=getattr(row, "gross_profit_margin", None),
+                    operating_margin=getattr(row, "operating_profit_margin", None),
+                    net_margin=getattr(row, "net_profit_margin", None),
+                    return_on_equity=getattr(row, "return_on_equity", None),
+                    current_ratio=getattr(row, "current_ratio", None),
+                    quick_ratio=getattr(row, "quick_ratio", None),
+                    cash_ratio=getattr(row, "cash_ratio", None),
+                    # nasdaq's free ratios feed doesn't cover valuation
+                    # multiples, leverage, turnover, growth, or per-share
+                    # figures — left None rather than guessed.
+                )
+            )
+            if len(out) >= limit:
+                break
+        return out
+
+    def _earnings_filing_dates(self, ticker: str) -> dict[tuple[int, int], _date]:
+        """(fiscal year, fiscal month) -> the real public earnings-release
+        date for that period, from nasdaq's historical_eps. Used to give
+        get_financial_metrics a genuine filing_date by matching periods,
+        since nasdaq's ratios endpoint has no filing date of its own."""
+        lookup: dict[tuple[int, int], _date] = {}
+        for row in self._results(self._client.equity.fundamental.historical_eps, ticker, limit=40, provider="nasdaq"):
+            period_end = _parse_fiscal_label(getattr(row, "fiscal_period_ending", None))
+            announced = getattr(row, "date", None)
+            if period_end is not None and isinstance(announced, _date):
+                lookup[(period_end.year, period_end.month)] = announced
+        return lookup
+
+    def _fmp_style_financial_metrics(self, ticker: str, end_date: str, period: str, limit: int) -> list[FinancialMetrics]:
         cutoff = _date.fromisoformat(end_date) - timedelta(days=self._filing_lag_days)
         # FMP's own default (ttm="only") returns a single current TTM blob —
         # the same problem as yfinance. ttm="exclude" asks for the real
@@ -405,7 +477,16 @@ class OpenBBClient:
         )
         out = []
         for row in rows[:limit]:
-            report_period = _iso(getattr(row, "date", None))
+            # nasdaq carries both: `fiscal_period_ending` (a "Sep 2026"
+            # label for the period) and `date`, the real public release
+            # date — genuinely later, confirmed live. Other providers
+            # (fmp) have no such label; their `date` is only the fiscal
+            # period end, not a real public date, so filing_date stays
+            # unknown for those — see the module docstring.
+            period_end = _parse_fiscal_label(getattr(row, "fiscal_period_ending", None))
+            announced = _iso(getattr(row, "date", None))
+            report_period = period_end.isoformat() if period_end is not None else announced
+            filing_date = announced if period_end is not None else None
             if report_period is None:
                 continue
             out.append(
@@ -413,9 +494,7 @@ class OpenBBClient:
                     ticker=ticker,
                     report_period=report_period,
                     source_type="eps",
-                    # Unknown here — see the module docstring; PEAD and anything
-                    # else keyed on filing_date will correctly abstain on these.
-                    filing_date=None,
+                    filing_date=filing_date,
                     filing_datetime=None,
                     quarterly=EarningsData(
                         revenue=getattr(row, "revenue_actual", None),
@@ -471,6 +550,20 @@ def _bar_time(value: Any) -> str:
     # A daily bar's date, with no intraday time component to add.
     day = value.isoformat() if isinstance(value, _date) else str(value)
     return f"{day}T00:00:00Z"
+
+
+def _parse_fiscal_label(label: Any) -> _date | None:
+    """Nasdaq's historical_eps names a period like 'Sep 2026' — a fiscal
+    month/year, not a date. Converts it to that month's last calendar day,
+    so it compares against period_ending/report_period from other calls."""
+    if not isinstance(label, str):
+        return None
+    try:
+        parsed = datetime.strptime(label, "%b %Y")
+    except ValueError:
+        return None
+    last_day = calendar.monthrange(parsed.year, parsed.month)[1]
+    return _date(parsed.year, parsed.month, last_day)
 
 
 def _iso(value: Any) -> str | None:

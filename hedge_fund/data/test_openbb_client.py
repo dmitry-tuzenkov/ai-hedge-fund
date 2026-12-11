@@ -4,8 +4,9 @@ Pins the behaviors the module docstring promises:
 
 1. yfinance is refused for fundamentals (it only exposes a current snapshot,
    never history — it cannot honor a point-in-time end_date).
-2. get_financial_metrics drops any period whose end is not safely older than
-   `filing_lag_days`, and never claims to know the real filing_date.
+2. get_financial_metrics uses a real filing_date when nasdaq's earnings
+   history matches the period, and otherwise falls back to the
+   conservative `filing_lag_days` exclusion rather than guessing one.
 3. get_news re-filters results against [start_date, end_date] itself, since
    Yahoo's own feed ignores that window and always returns today's news.
 4. get_insider_trades derives shares-owned-before from the real SEC fields.
@@ -177,35 +178,59 @@ def test_get_snapshot_none_with_no_results(obb):
 # ---------------------------------------------------------------------------
 
 
+def _nasdaq_ratios_row(period_ending, **overrides):
+    base = dict(
+        period_ending=period_ending,
+        fiscal_period="annual",
+        return_on_equity=1.2,
+        current_ratio=1.1,
+        quick_ratio=0.9,
+        cash_ratio=0.3,
+        gross_profit_margin=0.5,
+        operating_profit_margin=0.3,
+        net_profit_margin=0.2,
+    )
+    base.update(overrides)
+    return row(**base)
+
+
 def test_financial_metrics_drops_periods_inside_the_filing_lag(obb):
+    """With no matching earnings release to borrow a real filing_date from,
+    this falls back to the conservative lag — the nasdaq-default path."""
     end_date = "2025-06-30"
     safe = date(2025, 1, 31)  # well past the default 95-day lag
     too_recent = date(2025, 5, 31)  # under 95 days before end_date
-    obb.set_results(
-        "metrics",
-        [
-            row(period_ending=safe, fiscal_period="quarter", currency="USD", market_cap=1e9, enterprise_value=None, return_on_equity=None, return_on_assets=None, return_on_invested_capital=None, free_cash_flow_yield=None, ev_to_ebitda=None, ev_to_sales=None, days_of_sales_outstanding=None, operating_cycle=None),
-            row(period_ending=too_recent, fiscal_period="quarter", currency="USD", market_cap=2e9, enterprise_value=None, return_on_equity=None, return_on_assets=None, return_on_invested_capital=None, free_cash_flow_yield=None, ev_to_ebitda=None, ev_to_sales=None, days_of_sales_outstanding=None, operating_cycle=None),
-        ],
-    )
-    obb.set_results("ratios", [])
+    obb.set_results("ratios", [_nasdaq_ratios_row(safe), _nasdaq_ratios_row(too_recent)])
+    obb.set_results("historical_eps", [])  # no earnings releases to match against
     client = OpenBBClient(obb=obb)
 
     metrics = client.get_financial_metrics("AAPL", end_date)
 
     assert [m.report_period for m in metrics] == [safe.isoformat()]
-    assert metrics[0].market_cap == 1e9
+    assert metrics[0].filing_date is None
 
 
-def test_financial_metrics_never_claims_a_real_filing_date(obb):
-    safe = date(2025, 1, 1)
-    obb.set_results("metrics", [row(period_ending=safe, fiscal_period="annual", currency=None, market_cap=None, enterprise_value=None, return_on_equity=None, return_on_assets=None, return_on_invested_capital=None, free_cash_flow_yield=None, ev_to_ebitda=None, ev_to_sales=None, days_of_sales_outstanding=None, operating_cycle=None)])
-    obb.set_results("ratios", [])
+def test_financial_metrics_uses_the_real_filing_date_when_a_release_matches(obb):
+    period_end = date(2026, 9, 26)  # nasdaq's own fiscal period-end granularity
+    released = date(2026, 11, 2)  # the real, later, public earnings-release date
+    obb.set_results("ratios", [_nasdaq_ratios_row(period_end)])
+    obb.set_results("historical_eps", [row(date=released, fiscal_period_ending="Sep 2026", eps_actual=2.0, eps_estimated=1.9)])
     client = OpenBBClient(obb=obb)
 
-    metrics = client.get_financial_metrics("AAPL", "2025-12-01")
+    metrics = client.get_financial_metrics("AAPL", "2026-12-10")
 
-    assert metrics[0].filing_date is None and metrics[0].filing_datetime is None
+    assert metrics[0].filing_date == released.isoformat()
+    assert metrics[0].return_on_equity == 1.2
+
+
+def test_financial_metrics_excludes_a_period_whose_real_release_postdates_end_date(obb):
+    period_end = date(2026, 9, 26)
+    released = date(2026, 11, 2)
+    obb.set_results("ratios", [_nasdaq_ratios_row(period_end)])
+    obb.set_results("historical_eps", [row(date=released, fiscal_period_ending="Sep 2026", eps_actual=2.0, eps_estimated=1.9)])
+    client = OpenBBClient(obb=obb)
+
+    assert client.get_financial_metrics("AAPL", "2026-10-15") == []
 
 
 def test_financial_metrics_sends_fmp_specific_kwargs_only_for_fmp(obb):
@@ -345,11 +370,29 @@ def test_company_facts_none_with_no_results(obb):
 
 
 # ---------------------------------------------------------------------------
-# Earnings: filing_date always unknown, so PEAD-style consumers abstain
+# Earnings: nasdaq gives a real filing_date; fmp-shaped rows leave it None
 # ---------------------------------------------------------------------------
 
 
-def test_earnings_history_leaves_filing_date_none(obb):
+def test_earnings_history_uses_nasdaqs_real_release_date(obb):
+    """nasdaq's `date` is the real, later, public earnings-release date —
+    distinct from the fiscal period it reports on (`fiscal_period_ending`,
+    a 'Mon YYYY' label) — so this is a genuine filing_date, not a guess."""
+    obb.set_results(
+        "historical_eps",
+        [row(date=date(2026, 11, 2), fiscal_period_ending="Sep 2026", eps_actual=2.05, eps_estimated=1.98)],
+    )
+    history = OpenBBClient(obb=obb).get_earnings_history("AAPL")
+
+    assert history[0].report_period == "2026-09-30"  # the period's last calendar day
+    assert history[0].filing_date == "2026-11-02"
+    assert history[0].quarterly.earnings_per_share == 2.05
+
+
+def test_earnings_history_leaves_filing_date_none_without_a_fiscal_label(obb):
+    """A provider shape with no fiscal_period_ending label (e.g. fmp) has
+    only a fiscal period end in `date`, never a real public date — PEAD
+    and anything else keyed on filing_date correctly abstains on these."""
     obb.set_results(
         "historical_eps",
         [
@@ -365,6 +408,7 @@ def test_earnings_history_leaves_filing_date_none(obb):
     history = OpenBBClient(obb=obb).get_earnings_history("AAPL")
 
     assert history[0].filing_date is None
+    assert history[0].report_period == "2025-03-31"
     assert history[0].quarterly.earnings_per_share == 1.5
     assert history[0].quarterly.estimated_earnings_per_share == 1.4
 
