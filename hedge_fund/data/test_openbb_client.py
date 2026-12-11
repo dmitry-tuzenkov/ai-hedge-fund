@@ -121,6 +121,28 @@ def test_get_prices_translates_minute_interval(obb):
     assert obb.calls["price.historical"]["kwargs"]["interval"] == "5m"
 
 
+def test_get_prices_returns_empty_for_a_symbol_openbb_cannot_resolve(obb):
+    """An unknown/unresolvable ticker (e.g. a non-US-listed name yfinance
+    doesn't recognize) is a data fact, not an infra failure: OpenBB raises
+    EmptyDataError, and this client turns that into []."""
+    from openbb_core.provider.utils.errors import EmptyDataError
+
+    def raises(*args, **kwargs):
+        raise EmptyDataError("No results found. Try adjusting the query parameters.")
+
+    obb.equity.price.historical = raises
+    assert OpenBBClient(obb=obb).get_prices("ABN", "2025-01-01", "2025-01-10") == []
+
+
+def test_get_prices_still_raises_on_a_real_infra_failure(obb):
+    def raises(*args, **kwargs):
+        raise ConnectionError("network is down")
+
+    obb.equity.price.historical = raises
+    with pytest.raises(ConnectionError):
+        OpenBBClient(obb=obb).get_prices("AAPL", "2025-01-01", "2025-01-10")
+
+
 def test_get_prices_rejects_unsupported_interval(obb):
     client = OpenBBClient(obb=obb)
     with pytest.raises(ValueError, match="week"):

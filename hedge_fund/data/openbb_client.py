@@ -449,7 +449,19 @@ class OpenBBClient:
     # ------------------------------------------------------------------
 
     def _results(self, fn, *args, **kwargs) -> list:
-        return fn(*args, **kwargs).results
+        try:
+            return fn(*args, **kwargs).results
+        except Exception as exc:
+            # OpenBB's own "nothing found" signal (unknown symbol, no rows
+            # for the window, ...) — a data fact, not an infra failure, so
+            # it means [] here rather than a crash. Everything else (auth,
+            # network, rate limits, a provider validation error) still
+            # propagates unchanged: fail loud stays fail loud.
+            from openbb_core.provider.utils.errors import EmptyDataError
+
+            if isinstance(exc, EmptyDataError) or isinstance(exc.__cause__, EmptyDataError):
+                return []
+            raise
 
 
 def _bar_time(value: Any) -> str:
